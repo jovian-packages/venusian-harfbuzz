@@ -4,7 +4,7 @@ okf_version: "0.2"
 
 # jovian/venusian-harfbuzz
 
-* [Shaper](architecture/shaper.md) - HarfBuzzFontShaper opens one HarfBuzz font a source, sets a variable font's coordinates, and shapes text into a ShapedRun in drawing units.
+* [Shaper](architecture/shaper.md) - HarfBuzzFontShaper opens one HarfBuzz font a source, sets a variable font's coordinates, and shapes a range of a paragraph into a run read where HarfBuzz keeps it, in a buffer of its own.
 
 # Runbooks
 

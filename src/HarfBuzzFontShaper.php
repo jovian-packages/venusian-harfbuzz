@@ -2,38 +2,42 @@
 
 namespace Jovian\Typography\HarfBuzz;
 
-use hb_buffer_t;
 use hb_font_t;
-use hb_glyph_info_t;
-use hb_glyph_position_t;
 use hb_variation_t;
 use Surface\Contracts\Typography\FontShaper;
-use Surface\Contracts\Typography\FontSource;
 use Surface\Contracts\Typography\ShapedRun;
+use Surface\Contracts\Typography\TextDirection;
 use Surface\Contracts\Typography\TypographyException;
+use Surface\NutsAndBolts\FontSource;
 
 /**
- * Shapes with HarfBuzz through ext-harfbuzz: HarfBuzz opens the file itself (blob, face, font), and
- * shapes with its OpenType tables (GSUB, GPOS, and the 'kern' table when the face has no GPOS). A
- * source that names an instance of a variable font is shaped at it: each source has its own font,
- * with the source's variation coordinates set.
+ * Shapes with HarfBuzz through ext-harfbuzz: HarfBuzz opens the file itself (blob, face, font), and shapes with its
+ * OpenType tables (GSUB, GPOS, and the 'kern' table when the face has no GPOS). A source that names an instance of a
+ * variable font is shaped at it: each source has its own font, with the source's variation coordinates set.
  *
- * The run is laid out left to right, as the contract asks: the buffer's direction is set to LTR and
- * HarfBuzz guesses its script and language. The font's scale is the size in 1/65536ths, so HarfBuzz's
- * positions divided by 65536 are drawing units.
+ * The whole paragraph goes into the buffer with the range as its item, so HarfBuzz reads the characters around the
+ * range as context and each cluster is a byte of the paragraph. Direction and language are set as handed in, and the
+ * script when one is; with none, hb_buffer_guess_segment_properties() takes the script of the first character of the
+ * range that has one. The font's scale is the size in 1/65536ths, so 65536 of HarfBuzz's positions make one drawing
+ * unit.
  */
 final class HarfBuzzFontShaper implements FontShaper
 {
-    /** The scale is an int: sizes up to this, in drawing units. */
+    /** The scale is a 32-bit int: sizes up to this, in drawing units. */
     public const float LARGEST_SIZE = 32767.0;
 
     /** @var array<string, hb_font_t> */
     private array $fonts = [];
 
-    private ?hb_buffer_t $buffer = null;
-
-    public function shape(string $text, FontSource $source, float $size): ShapedRun
+    /**
+     * @throws TypographyException When the range is not inside the text, the size is outside what HarfBuzz's scale
+     *                             holds, or the source cannot be opened.
+     */
+    public function shape(string $text, int $from, int $to, FontSource $source, float $size, TextDirection $direction, ?string $script, string $language): ShapedRun
     {
+        if ($from < 0 || $from > $to || $to > strlen($text)) {
+            throw new TypographyException(sprintf('A run is shaped from bytes inside its text: %d up to %d of %d.', $from, $to, strlen($text)));
+        }
         if (! ($size > 0.0 && $size <= self::LARGEST_SIZE)) {
             throw new TypographyException(sprintf('HarfBuzz shapes at sizes above 0 up to %s; got %s.', self::LARGEST_SIZE, $size));
         }
@@ -41,42 +45,31 @@ final class HarfBuzzFontShaper implements FontShaper
         $scale = (int) round($size * 65536);
         hb_font_set_scale($font, $scale, $scale);
 
-        $buffer = $this->buffer ??= hb_buffer_create();
-        hb_buffer_reset($buffer);
-        hb_buffer_add_utf8($buffer, $text, -1, 0, -1);
-        hb_buffer_set_direction($buffer, HB_DIRECTION_LTR);
+        $buffer = hb_buffer_create();
+        hb_buffer_add_utf8($buffer, $text, strlen($text), $from, $to - $from);
+        hb_buffer_set_direction($buffer, $direction === TextDirection::RIGHT_TO_LEFT ? HB_DIRECTION_RTL : HB_DIRECTION_LTR);
+        hb_buffer_set_language($buffer, hb_language_from_string($language, strlen($language)));
+        if (! is_null($script)) {
+            hb_buffer_set_script($buffer, hb_script_from_string($script, strlen($script)));
+        }
         hb_buffer_guess_segment_properties($buffer);
         hb_shape($font, $buffer, null, 0);
 
-        $infos = hb_buffer_get_glyph_infos($buffer, $count);
-        $positions = hb_buffer_get_glyph_positions($buffer, $count);
-
-        return new ShapedRun(
-            $source,
-            $size,
-            array_map(fn (hb_glyph_info_t $info): int => $info->codepoint, $infos),
-            array_map(fn (hb_glyph_info_t $info): int => $info->cluster, $infos),
-            array_map(fn (hb_glyph_position_t $at): float => $at->x_advance / 65536, $positions),
-            array_map(fn (hb_glyph_position_t $at): float => $at->x_offset / 65536, $positions),
-            array_map(fn (hb_glyph_position_t $at): float => $at->y_offset / 65536, $positions),
-        );
+        return new HarfBuzzShapedRun($buffer, $from, $to, 65536);
     }
 
-    /** Destroys the fonts and the buffer it made. */
+    /** Destroys the fonts it made. */
     public function __destruct()
     {
         foreach ($this->fonts as $font) {
             hb_font_destroy($font);
         }
-        if ($this->buffer !== null) {
-            hb_buffer_destroy($this->buffer);
-        }
     }
 
     /**
-     * The source's font, made once: the font holds its face and the face its blob. HarfBuzz reads a
-     * file it cannot open, or one that is not a font, as an empty face, and takes any face index of a
-     * single font as its one face; hb_face_count() tells those apart.
+     * The source's font, made once: the font holds its face and the face its blob. HarfBuzz reads a file it cannot
+     * open, or one that is not a font, as an empty face, and takes any face index of a single font as its one face;
+     * hb_face_count() tells those apart.
      *
      * @throws TypographyException When the file is not a font HarfBuzz reads, or has no such face.
      */
